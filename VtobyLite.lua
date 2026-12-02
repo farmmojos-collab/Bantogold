@@ -2825,9 +2825,9 @@ if okW then
         local okPk, Pk = pcall(function() return Disc.get("Packets") end)
         if not okPk then Pk = nil end
 
-        local function findMount(hrp)
+        local function findMountIn(hrp, radius)
             local best, bestSeat, bestScore
-            for _, part in ipairs(workspace:GetPartBoundsInRadius(hrp.Position, 80)) do
+            for _, part in ipairs(workspace:GetPartBoundsInRadius(hrp.Position, radius)) do
                 if part:IsA("Seat") or part:IsA("VehicleSeat") then
                     local model = part:FindFirstAncestorOfClass("Model")
                     if model and not Players:GetPlayerFromCharacter(model)
@@ -2840,6 +2840,17 @@ if okW then
             return best, bestSeat
         end
 
+        local function findMount(hrp)
+            for _, radius in ipairs({ 80, 250 }) do
+                local model, seat = findMountIn(hrp, radius)
+                if model then return model, seat end
+            end
+        end
+
+        local function seatIsFree(seat)
+            return seat ~= nil and seat.Parent ~= nil and (seat:IsA("Seat") or seat:IsA("VehicleSeat")) and seat.Occupant == nil
+        end
+
         local function tryRemount(hum, hrp)
             local model, seat
 
@@ -2847,12 +2858,16 @@ if okW then
             pcall(restoreCollision)
 
             local ls = V_BANTO.lastSeat
-            if ls and ls.Parent and (ls:IsA("Seat") or ls:IsA("VehicleSeat")) and ls.Occupant == nil then
+            if seatIsFree(ls) and V_BANTO.last then
                 model, seat = V_BANTO.last, ls
             else
                 model, seat = findMount(hrp)
             end
-            if not model then return "no Banto with a seat nearby (80 studs)" end
+            if not model or not seat then return "no free Banto seat within 250 studs" end
+
+            pcall(function() seat.Disabled = false end)
+            pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end)
+            pcall(function() hum.Sit = false end)
             if fireproximityprompt then
                 for _, d in ipairs(model:GetDescendants()) do
                     if d:IsA("ProximityPrompt") then
@@ -2890,6 +2905,8 @@ if okW then
         task.spawn(function()
             local lastTry = 0
             local prevSeated = false
+            local shownStatus
+            local attempting, attemptStart, attemptNumber = false, 0, 0
             while aliveAddon do
                 task.wait(0.5)
                 Hub.Try("Banto remount", function()
@@ -2907,10 +2924,22 @@ if okW then
                         prevSeated = seatedNow
                         if hum.SeatPart then
                             bantoStatus = "mounted"
-                        elseif tick() - lastTry > 1.5 then
+                        elseif tick() - lastTry > 1.5 and (not attempting or tick() - attemptStart > 8) then
+                            -- each attempt runs in its own thread: if one call never returns,
+                            -- the watchdog above releases the lock after 8 s and the next attempt starts
                             lastTry = tick()
-                            local ok, msg = pcall(tryRemount, hum, hrp)
-                            bantoStatus = ok and tostring(msg) or ("error: " .. tostring(msg))
+                            attempting, attemptStart = true, tick()
+                            attemptNumber = attemptNumber + 1
+                            local number = attemptNumber
+                            task.spawn(function()
+                                local ok, msg = pcall(tryRemount, hum, hrp)
+                                bantoStatus = ok and tostring(msg) or ("error: " .. tostring(msg))
+                                if number == attemptNumber then attempting = false end
+                            end)
+                        end
+                        if bantoStatus ~= shownStatus then
+                            shownStatus = bantoStatus
+                            print("[Vtoby-BANTO] " .. bantoStatus)
                         end
                     end
                 end
