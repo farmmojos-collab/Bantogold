@@ -1,13 +1,4 @@
---[[ Vtoby Lite: Start Path / Stop Path farm. Saved routes live in "VtobyData". Unload: getgenv().VtobyLite.Unload() ]]
-local function VtobyMain()
-
-local Shared = (getgenv and getgenv()) or _G
-if type(Shared.VtobyLite) == "table" and type(Shared.VtobyLite.Unload) == "function" then
-    local okUnload, errUnload = pcall(Shared.VtobyLite.Unload)
-    if not okUnload then warn("[Vtoby] previous instance did not unload cleanly: " .. tostring(errUnload)) end
-    Shared.VtobyLite = nil
-end
-
+--[[ Vtoby Lite: Start Path / Stop Path farm. Saved routes live in "VtobyData". ]]
 pcall(function()
     local LEGACY_DIR, DATA_DIR = "ASTERTween", "VtobyData"
     if not (isfolder and makefolder and listfiles and readfile and writefile and isfile) then return end
@@ -32,7 +23,7 @@ local Hub = (function()
     local Players = game:GetService("Players")
     local LocalPlayer = Players.LocalPlayer
 
-    local Hub = { OnClose = {} }
+    local Hub = { TabList = {}, OnClose = {} }
 
     local Theme = {
         bg       = Color3.fromRGB(17, 18, 22),
@@ -119,70 +110,87 @@ local Hub = (function()
     main.Parent = gui
     Hub.Main = main
 
-    Hub.Connections = {}
-    function Hub.Track(connection)
-        if connection then Hub.Connections[#Hub.Connections + 1] = connection end
-        return connection
-    end
-
-    local closed = false
-    local lastErrors, activeLoops = {}, {}
-
-    function Hub.Try(name, fn, ...)
-        local ok, err = pcall(fn, ...)
-        if not ok then
-            local message = tostring(err)
-            if lastErrors[name] ~= message then
-                lastErrors[name] = message
-                warn("[Vtoby] " .. name .. ": " .. message)
-            end
-        end
-        return ok
-    end
-
-    function Hub.Safe(name, fn)
-        return function(...) return Hub.Try(name, fn, ...) end
-    end
-
-    function Hub.Supervise(name, loop, wanted, cleanup)
-        if activeLoops[name] then return end
-        activeLoops[name] = true
-        task.spawn(function()
-            local failures = 0
-            while not closed and wanted() do
-                local ok, err = pcall(loop)
-                if ok then break end
-                failures = failures + 1
-                warn(("[Vtoby] %s failed (%d/5): %s"):format(name, failures, tostring(err)))
-                if cleanup then pcall(cleanup) end
-                if failures >= 5 then
-                    warn("[Vtoby] " .. name .. " stopped after repeated errors")
-                    break
-                end
-                task.wait(math.min(failures, 3))
-            end
-            activeLoops[name] = nil
-        end)
-    end
-
     function Hub:Close()
-        if closed then return end
-        closed = true
-
-        for index = #Hub.OnClose, 1, -1 do
-            local ok, err = pcall(Hub.OnClose[index])
-            if not ok then warn("[Vtoby] close handler failed: " .. tostring(err)) end
-        end
-        for _, connection in ipairs(Hub.Connections) do
-            pcall(function() connection:Disconnect() end)
-        end
-        table.clear(Hub.Connections)
-        if Shared.VtobyLite == Hub.Api then Shared.VtobyLite = nil end
+        for _, callback in ipairs(Hub.OnClose) do pcall(callback) end
         gui:Destroy()
     end
 
-    Hub.Api = { Version = "lite-2", Unload = function() Hub:Close() end }
-    Shared.VtobyLite = Hub.Api
+    function Hub.MakeSwitch(_, initial)
+        local state = initial and true or false
+        return {
+            Set = function(value) state = value and true or false end,
+            Get = function() return state end,
+        }
+    end
+
+    function Hub:CreateTab(name)
+        local Tab = { Options = {}, Registry = {}, Gui = gui, Name = name, Theme = Theme }
+        Tab.Scroll = Instance.new("ScrollingFrame")
+
+        local order = 0
+        function Tab:NextOrder()
+            order = order + 1
+            return order
+        end
+
+        function Tab:AddLabel(text)
+            local row = Instance.new("Frame")
+            local label = Instance.new("TextLabel")
+            label.Text = tostring(text)
+            label.Parent = row
+            return label
+        end
+
+        function Tab:AddToggle(toggleName, default)
+            local state = default and true or false
+            Tab.Registry[toggleName] = {
+                SetValue = function(a, b)
+                    local value = a
+                    if type(a) == "table" then value = b end
+                    state = value and true or false
+                end,
+                GetValue = function() return state end,
+            }
+            return Tab.Registry[toggleName]
+        end
+
+        function Tab:AddSlider(sliderName, min, _, default)
+            local current = tonumber(default) or min
+            local object = {}
+            function object:GetValue() return current end
+            Tab.Registry[sliderName] = object
+            return object
+        end
+
+        function Tab:AddButton() end
+
+        function Tab:AddInput(inputName, default)
+            local current = default or ""
+            local object = {}
+            function object:GetValue() return current end
+            Tab.Registry[inputName] = object
+            return object
+        end
+
+        function Tab:AddDropdown(dropdownName, values, default, callback)
+            local items, current = values or {}, default
+            local object = {}
+            function object:SetValues(newValues) items = newValues or {} end
+            function object:SetValue(value)
+                current = value
+                if callback then
+                    local ok, err = pcall(callback, value)
+                    if not ok then warn("[Hub:" .. name .. "] " .. tostring(err)) end
+                end
+            end
+            function object:GetValue() return current end
+            Tab.Registry[dropdownName] = object
+            return object
+        end
+
+        table.insert(Hub.TabList, Tab)
+        return Tab
+    end
 
     return Hub
 end)()
@@ -192,35 +200,6 @@ local CoinPress = {
     status = "Starting", working = false, active = 0, found = 0,
     goldUsed = 0, made = 0, startTime = tick(),
 }
-
-local Settings, TweenService, runs, httpservice
-local __V_RUNTIME, CURRENT_SESSION, V_BANTO, V_EMBEDDED_PATH_NAME
-local getVEnv, isRuntimeSessionActive, trackConnection
-local getWorkspaceResources, getWorkspaceDeployables
-
-local currentWaypoint, isTweening, isWaitingForWaypoint, walkingToWaypoint
-local waypointWaitStartTime, waterTweenActive, positionHistory, maxHistorySize
-local stuckCheckWaypoint, stuckCheckStartDistance, stuckCheckTimer
-local walkAttemptTimer, maxWalkAttemptTime, noclipTimer, movementConnection
-
-local GOLD_SPEED_MAX, WALK_SPEED, NEAR_GOLD_SPEED
-local SPEED_VARIANCE, SPEED_CHANGE_INTERVAL, lastSpeedChange, currentSpeedMultiplier
-local MINIMUM_PROGRESS, STUCK_CHECK_INTERVAL
-
-local alignPosition, alignAttachment0, alignAttachment1, antiFlipGyro
-local originalCollision, restoreCollision, rayParams
-local captureCollisionState, updateRayParams
-local createAlignPosition, removeAlignPosition, removeBodyVelocity
-local enableAntiFlip, disableAntiFlip, disableWorldCollision, restoreWorldNoclip, noclip
-local hasLineOfSight, hasGroundBeneath, isAboveWater, isPathClearToTarget
-local wouldTweenHitTerrain, findNearestAccessibleWaypoint, getRandomizedSpeed
-
-local tweenToWaypoint, walkToWaypoint, startMovementEngine, initializeCircuit
-local startGoldCircuit, stopGoldCircuit, startGoldNoclip, updateVisualNodes
-
-local vAddPoint, vRefPoint, vNormalizePositions, vInsertRepaint
-local getGoldPathList, saveCurrentPath, loadPath
-local getToolSlot, equipItemPacket, isToolEquipped, isAnyToolEquipped
 
 task.spawn(function()
     local RunService = game:GetService("RunService")
@@ -572,8 +551,8 @@ task.spawn(function()
     local wasRunning, goldBase, goldStart, goldEnd = false, nil, 0, 0
 
     local lastT = tick()
-
-    local function refresh()
+    while alive do
+        task.wait(0.5)
         local now = tick()
         fps = math.floor(frames / math.max(now - lastT, 0.001) + 0.5)
         frames, lastT = 0, now
@@ -632,17 +611,15 @@ task.spawn(function()
         end
         modulesCount.Text = string.format("%d/%d active", active, #modules)
     end
-
-    local lastError
-    while alive do
-        task.wait(0.5)
-        local ok, err = pcall(refresh)
-        if not ok and err ~= lastError then
-            lastError = err
-            warn("[Vtoby] Stats refresh: " .. tostring(err))
-        end
-    end
 end)
+
+local TabWaypoints = Hub:CreateTab("Waypoints")
+local TabBoo = Hub:CreateTab("Boo Lite")
+local TabFarm = Hub:CreateTab("Farm2")
+local TabEquip = Hub:CreateTab("AutoEquip")
+local TabRoute = Hub:CreateTab("Route")
+local TabPlayer = Hub:CreateTab("Player")
+local HomeSync = function() end
 
 local Disc = (function()
     local RS = game:GetService("ReplicatedStorage")
@@ -1036,22 +1013,21 @@ do
     task.spawn(function()
         local last
         while running do
-            Hub.Try("Coin Press counter", function()
-                local gold = goldInBag()
-                if gold then
-                    if last and gold < last and CoinPress.working then
-                        CoinPress.goldUsed = CoinPress.goldUsed + (last - gold)
-                        CoinPress.made = CoinPress.goldUsed * COINS_PER_GOLD
-                    end
-                    last = gold
+            local gold = goldInBag()
+            if gold then
+                if last and gold < last and CoinPress.working then
+                    CoinPress.goldUsed = CoinPress.goldUsed + (last - gold)
+                    CoinPress.made = CoinPress.goldUsed * COINS_PER_GOLD
                 end
-            end)
+                last = gold
+            end
             task.wait(0.1)
         end
     end)
 end
 
 local function loadWaypoints()
+    WaypointUI = TabWaypoints
 
     local Players = game:GetService("Players")
     local UserInputService = game:GetService("UserInputService")
@@ -1128,7 +1104,7 @@ local function loadWaypoints()
             end
         end
         if plr.Character then captureCollisionState() end
-        Hub.Track(plr.CharacterAdded:Connect(function() task.wait(1) captureCollisionState() end))
+        plr.CharacterAdded:Connect(function() task.wait(1) captureCollisionState() end)
 
         Settings = Settings or {}
         Settings.GoldCircuitEnabled = Settings.GoldCircuitEnabled or false
@@ -1468,6 +1444,58 @@ local function loadWaypoints()
         end
     end
 
+    function updateVisualNodes()
+        local f = workspace:FindFirstChild("GoldNodes")
+        if not Settings.GoldVisual then if f then f:Destroy() end return end
+        if not f then f = Instance.new("Folder", workspace) f.Name = "GoldNodes" end
+        f:ClearAllChildren()
+
+        local RENDER_DISTANCE = 300
+
+        local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+        local playerPos = hrp and hrp.Position or Vector3.new(0,0,0)
+
+        for i, pos in ipairs(Settings.recordedPositions) do
+
+            if true then
+                local p = Instance.new("Part", f)
+                p.Size = Vector3.new(0.3, 0.3, 0.3)
+                p.Position = Vector3.new(pos.X, pos.Y, pos.Z)
+                p.Anchored = true
+                p.CanCollide = false
+                p.Color = Color3.fromRGB(255, 215, 0)
+                p.Transparency = 0.5
+                p.Material = Enum.Material.Neon
+
+                local bg = Instance.new("BillboardGui", p)
+                bg.Size = UDim2.new(0, 20, 0, 20)
+                bg.StudsOffset = Vector3.new(0, 1.5, 0)
+                bg.AlwaysOnTop = true
+
+                local frame = Instance.new("Frame", bg)
+                frame.Size = UDim2.new(1, 0, 1, 0)
+                frame.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+                frame.BackgroundTransparency = 0.3
+
+                local corner = Instance.new("UICorner", frame)
+                corner.CornerRadius = UDim.new(1, 0)
+
+                local border = Instance.new("UIStroke", frame)
+                border.Color = Color3.fromRGB(255, 215, 0)
+                border.Thickness = 1.5
+                border.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+                local tl = Instance.new("TextLabel", frame)
+                tl.Size = UDim2.new(1, 0, 1, 0)
+                tl.BackgroundTransparency = 1
+                tl.Text = tostring(i)
+                tl.TextColor3 = Color3.new(1, 1, 1)
+                tl.TextSize = 10
+                tl.Font = Enum.Font.GothamBold
+            end
+        end
+    end
+
     function initializeCircuit()
         local pathFolder = "VtobyData"
         local fileName = "GoldCircuit.json"
@@ -1523,7 +1551,7 @@ local function loadWaypoints()
     function updateRayParams()
         if plr.Character then rayParams.FilterDescendantsInstances = {plr.Character} end
     end
-    Hub.Track(plr.CharacterAdded:Connect(updateRayParams))
+    plr.CharacterAdded:Connect(updateRayParams)
     if plr.Character then updateRayParams() end
 
     GOLD_SPEED_MAX = 32
@@ -1705,6 +1733,15 @@ local function loadWaypoints()
         if bg then bg:Destroy() end
     end
 
+    function tweenToWaypoint(hrp, hum, target, speed)
+        removeBodyVelocity(hrp)
+        hum:ChangeState(Enum.HumanoidStateType.Freefall)
+        if not alignPosition then createAlignPosition(hrp) end
+        alignAttachment1.WorldPosition = target
+        alignPosition.MaxVelocity = speed
+        isTweening = true
+    end
+
     function walkToWaypoint(hrp, hum, target, speed)
         local bv = hrp:FindFirstChild("CircuitBodyVelocity")
         local bg = hrp:FindFirstChild("CircuitBodyGyro")
@@ -1853,6 +1890,326 @@ local function loadWaypoints()
         end
     end
 
+    function startMovementEngine()
+        if movementConnection then return end
+        positionHistory = {}
+        local lastFramePos = nil
+        local isWaitingForDelay = false
+        local delayStartTime = 0
+        local goldWaitNode = nil
+
+        local function isGoldNodeModel(m)
+            if not m or not m:IsA("Model") then return false end
+            local lname = m.Name:lower()
+            if lname:find("gold node", 1, true) or m:GetAttribute("EntityID") == 422 then return true end
+            if lname:find("gold", 1, true) and (m.Parent == workspace:FindFirstChild("Resources") or m.Parent == workspace:FindFirstChild("Mounds")) then
+                return true
+            end
+            return false
+        end
+
+        local function findNearbyGoldNode(pos, radius)
+            local ignore = { workspace.Terrain }
+            local playersFolder = workspace:FindFirstChild("Players")
+            if playersFolder then table.insert(ignore, playersFolder) end
+            local itemsFolder = workspace:FindFirstChild("Items")
+            if itemsFolder then table.insert(ignore, itemsFolder) end
+            if plr.Character then table.insert(ignore, plr.Character) end
+            for _, o in ipairs(game:GetService("CollectionService"):GetTagged("Contents")) do table.insert(ignore, o) end
+            local params = OverlapParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.FilterDescendantsInstances = ignore
+            local side = radius * 2 + 4
+            local parts = workspace:GetPartBoundsInBox(CFrame.new(pos), Vector3.new(side, side, side), params)
+            local best, bestDist, seen = nil, radius, {}
+            for _, part in ipairs(parts) do
+                local m = part
+                while m and m ~= workspace do
+                    if m:IsA("Model") and not seen[m] then
+                        seen[m] = true
+                        if isGoldNodeModel(m) then
+
+                            local d
+                            local okB, bcf, bsize = pcall(function() return m:GetBoundingBox() end)
+                            if okB and bcf and bsize then
+                                local lp = bcf:PointToObjectSpace(pos)
+                                local h = bsize / 2
+                                d = Vector3.new(math.max(math.abs(lp.X) - h.X, 0), math.max(math.abs(lp.Y) - h.Y, 0), math.max(math.abs(lp.Z) - h.Z, 0)).Magnitude
+                            else
+                                local okP, piv = pcall(function() return m:GetPivot().Position end)
+                                if okP then d = (piv - pos).Magnitude end
+                            end
+                            if d and d <= bestDist then best, bestDist = m, d end
+                        end
+                    end
+                    m = m.Parent
+                end
+            end
+            return best, bestDist
+        end
+
+        local lastDiagTick = 0
+        local goldLogAt = {}
+        local function diagnoseGold(pos, radius)
+            if tick() - lastDiagTick < 3 then return end
+            lastDiagTick = tick()
+            local ignore = { workspace.Terrain }
+            if plr.Character then table.insert(ignore, plr.Character) end
+            local playersFolder = workspace:FindFirstChild("Players")
+            if playersFolder then table.insert(ignore, playersFolder) end
+            local params = OverlapParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.FilterDescendantsInstances = ignore
+            local okS, parts = pcall(function()
+                return workspace:GetPartBoundsInBox(CFrame.new(pos), Vector3.new(120, 120, 120), params)
+            end)
+            if not okS then return end
+            local best, bestD, bestPart = nil, math.huge, nil
+            for _, part in ipairs(parts) do
+                local m = part
+                while m and m ~= workspace do
+                    if m.Name:lower():find("gold", 1, true) then
+                        local d = (part.Position - pos).Magnitude
+                        if d < bestD then best, bestD, bestPart = m, d, part end
+                        break
+                    end
+                    m = m.Parent
+                end
+            end
+            if best then
+                print(string.format("[GoldDelay] NOT detected (radius %d). Nearest 'gold': %s [%s] parent=%s at %.1f studs, height dy=%.1f",
+                radius, best.Name, best.ClassName, best.Parent and best.Parent.Name or "?", bestD, bestPart.Position.Y - pos.Y))
+            else
+                print(string.format("[GoldDelay] NOT detected (radius %d). Nothing with 'gold' in its name within 60 studs", radius))
+            end
+        end
+        local lastDecisionTick = 0
+        local cachedShouldTween = false
+        local cachedTweenReason = ""
+        local cachedWalkSpeed = 20
+        movementConnection = runs.Heartbeat:Connect(function(deltaTime)
+            if not Settings.GoldCircuitEnabled then
+                if movementConnection then movementConnection:Disconnect() movementConnection = nil end
+                local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+                if hrp then removeBodyVelocity(hrp) end
+                local hum0 = plr.Character and plr.Character:FindFirstChild("Humanoid")
+                if hum0 then hum0.WalkSpeed = Settings.WalkSpeed or 16 end
+                if hrp and not isTweening then table.insert(positionHistory, hrp.Position) if #positionHistory > maxHistorySize then table.remove(positionHistory, 1) end end
+                restoreCollision()
+                isTweening = false walkingToWaypoint = false walkAttemptTimer = 0 stuckCheckWaypoint = nil stuckCheckStartDistance = nil stuckCheckTimer = 0 isWaitingForWaypoint = false
+                isWaitingForDelay = false delayStartTime = 0 goldWaitNode = nil
+                lastFramePos = nil
+                return
+            end
+
+            if #Settings.recordedPositions == 0 then return end
+            local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+            local hum = plr.Character and plr.Character:FindFirstChild("Humanoid")
+            if not hrp or not hum then return end
+
+            local currentPos = hrp.Position
+            if lastFramePos then
+                local distMoved = (currentPos - lastFramePos).Magnitude
+                if distMoved > 10 then
+                    local closestIndex, closestDist = findNearestAccessibleWaypoint(currentPos)
+                    if closestIndex then
+                        currentWaypoint = closestIndex
+                        walkingToWaypoint = false
+                        isTweening = false
+                        if alignPosition then removeAlignPosition() end
+                        if hum then hum:ChangeState(Enum.HumanoidStateType.Running) end
+                        walkAttemptTimer = 0
+                    end
+                end
+            end
+            lastFramePos = currentPos
+
+            enableAntiFlip(hrp)
+            if (hum.PlatformStand or hum.Sit or hum:GetState() == Enum.HumanoidStateType.FallingDown or hum:GetState() == Enum.HumanoidStateType.Ragdoll) and not isTweening then
+                hum.PlatformStand = false hum.Sit = false hum:ChangeState(Enum.HumanoidStateType.Running)
+            end
+            if currentWaypoint > #Settings.recordedPositions then currentWaypoint = 1 walkingToWaypoint = false walkAttemptTimer = 0 removeBodyVelocity(hrp) removeAlignPosition() isTweening = false if hum then hum:ChangeState(Enum.HumanoidStateType.Running) hum.PlatformStand = false end stuckCheckWaypoint = nil stuckCheckStartDistance = nil stuckCheckTimer = 0 isWaitingForWaypoint = false return end
+            local targetPos = Settings.recordedPositions[currentWaypoint]
+            if not targetPos then currentWaypoint = 1 return end
+            local target = Vector3.new(targetPos.X, targetPos.Y, targetPos.Z)
+            local currentPos = hrp.Position
+            local direction = (target - currentPos)
+            local distance = direction.Magnitude
+            if walkingToWaypoint and not isTweening then local velocity = hrp.Velocity.Magnitude if velocity < 0.5 and distance > 5 then walkAttemptTimer = walkAttemptTimer + deltaTime if walkAttemptTimer > 1.0 then shouldTween = true walkingToWaypoint = false walkAttemptTimer = 0 end else if velocity > 1 then walkAttemptTimer = 0 end end end
+            if not isTweening then
+                if stuckCheckWaypoint ~= currentWaypoint then stuckCheckWaypoint = currentWaypoint stuckCheckStartDistance = distance stuckCheckTimer = 0 else
+                    stuckCheckTimer = stuckCheckTimer + deltaTime
+                    if stuckCheckTimer >= STUCK_CHECK_INTERVAL then
+                        local progressMade = stuckCheckStartDistance - distance
+                        if progressMade < MINIMUM_PROGRESS then
+                            local closestIndex, closestDist, foundAccessible = findNearestAccessibleWaypoint(hrp.Position)
+                            if closestIndex and closestIndex ~= currentWaypoint and foundAccessible then currentWaypoint = closestIndex else currentWaypoint = currentWaypoint + 1 end
+                            walkingToWaypoint = false walkAttemptTimer = 0 removeBodyVelocity(hrp) removeAlignPosition() positionHistory = {} stuckCheckWaypoint = nil stuckCheckStartDistance = nil stuckCheckTimer = 0 task.wait(0.5) return
+                        else stuckCheckStartDistance = distance stuckCheckTimer = 0 end
+                    end
+                end
+            end
+            if distance <= 3 then
+
+                local currentWPData = Settings.recordedPositions[currentWaypoint]
+                if currentWPData and currentWPData.waitTime and currentWPData.waitTime > 0 then
+                    if not isWaitingForWaypoint then
+                        isWaitingForWaypoint = true
+                        waypointWaitStartTime = tick()
+                        if isTweening then removeAlignPosition() isTweening = false hum:ChangeState(Enum.HumanoidStateType.Running) if not Settings.GoldNoclip then restoreCollision() end end
+                        removeBodyVelocity(hrp)
+                        hrp.Velocity = Vector3.new(0,0,0)
+                        hum:MoveTo(hrp.Position)
+                        return
+                    else
+                        if tick() - waypointWaitStartTime < currentWPData.waitTime then
+                            return
+                        else
+                            isWaitingForWaypoint = false
+                        end
+                    end
+                else
+                    isWaitingForWaypoint = false
+                end
+
+                if not isWaitingForDelay then
+                    local foundGold = false
+                    goldWaitNode = nil
+                    local searchRadius = tonumber(Settings.GoldDetectRange) or 13
+                    local nodeModel, nodeDist = findNearbyGoldNode(hrp.Position, searchRadius)
+                    if nodeModel then
+                        foundGold = true
+                        goldWaitNode = nodeModel
+                        local now = tick()
+                        if not goldLogAt[nodeModel] or now - goldLogAt[nodeModel] > 3 then
+                            goldLogAt[nodeModel] = now
+                            print(string.format("[GoldDelay] gold node detectado: %s a %.1f studs", nodeModel.Name, nodeDist))
+                        end
+                    else
+                        local checkParts = workspace:GetPartBoundsInRadius(hrp.Position, searchRadius)
+                        for _, p in pairs(checkParts) do
+                            local parentIsGold = p.Parent and (p.Parent.Name:lower():find("gold node") or p.Parent:GetAttribute("EntityID") == 422)
+                            local nameMatch = p.Name:lower():find("gold node") or parentIsGold
+                            if nameMatch then
+                                foundGold = true
+                                goldWaitNode = parentIsGold and p.Parent or p
+                                break
+                            end
+                        end
+                    end
+
+                    if not foundGold then diagnoseGold(hrp.Position, searchRadius) end
+
+                    print(string.format("[GoldDelay] waypoint %d | radius=%s | wait until mined=%s | delay=%s | max=%s | gold=%s",
+                        currentWaypoint, tostring(searchRadius), tostring(Settings.GoldWaitUntilMined),
+                        tostring(Settings.GoldDelay), tostring(Settings.GoldMaxWait),
+                    foundGold and tostring(goldWaitNode and goldWaitNode.Name) or "not found"))
+
+                    if foundGold and (Settings.GoldDelay > 0 or Settings.GoldWaitUntilMined) then
+                        isWaitingForDelay = true
+                        delayStartTime = tick()
+                        if isTweening then removeAlignPosition() isTweening = false hum:ChangeState(Enum.HumanoidStateType.Running) if not Settings.GoldNoclip then restoreCollision() end end
+                        removeBodyVelocity(hrp)
+                        hrp.Velocity = Vector3.new(0,0,0)
+                        return
+                    end
+                else
+                    local waited = tick() - delayStartTime
+
+                    local stillMining = Settings.GoldWaitUntilMined
+                        and goldWaitNode ~= nil
+                        and goldWaitNode.Parent ~= nil
+                        and goldWaitNode:IsDescendantOf(workspace)
+                        and waited < (tonumber(Settings.GoldMaxWait) or 20)
+                    if waited < Settings.GoldDelay or stillMining then
+                        return
+                    else
+                        print(string.format("[GoldDelay] wait finished after %.1fs | node still on map=%s",
+                        waited, tostring(goldWaitNode ~= nil and goldWaitNode.Parent ~= nil)))
+                        isWaitingForDelay = false
+                        goldWaitNode = nil
+                    end
+                end
+
+                local nextIndex = currentWaypoint + 1
+                if nextIndex > #Settings.recordedPositions then nextIndex = 1 end
+                local currentAboveWater = Settings.WaterTweenEnabled and (isAboveWater(currentPos) or isAboveWater(target))
+                local nextAboveWater = false
+                local nextPosData = Settings.recordedPositions[nextIndex]
+                if nextPosData then local nextVec = Vector3.new(nextPosData.X, nextPosData.Y, nextPosData.Z) nextAboveWater = Settings.WaterTweenEnabled and isAboveWater(nextVec) end
+                currentWaypoint = nextIndex walkingToWaypoint = false walkAttemptTimer = 0 stuckCheckWaypoint = nil stuckCheckStartDistance = nil stuckCheckTimer = 0 isWaitingForWaypoint = false
+                if isTweening and nextPosData then local nextTarget = Vector3.new(nextPosData.X, nextPosData.Y, nextPosData.Z) tweenToWaypoint(hrp, hum, nextTarget, getRandomizedSpeed(WALK_SPEED)) waterTweenActive = true else
+                    if isTweening then removeAlignPosition() isTweening = false hum:ChangeState(Enum.HumanoidStateType.Running) if not Settings.GoldNoclip then restoreCollision() end else removeBodyVelocity(hrp) end waterTweenActive = false
+                end
+                return
+            end
+            if #positionHistory >= 3 and not isTweening then local previousPos = positionHistory[#positionHistory - 1] if previousPos then local horizontalPrev = Vector2.new(previousPos.X, previousPos.Z) local horizontalCurrent = Vector2.new(currentPos.X, currentPos.Z) local snapDistance = (horizontalCurrent - horizontalPrev).Magnitude if snapDistance > 10 then local closestIndex, closestDist = findNearestAccessibleWaypoint(hrp.Position) if closestIndex and closestIndex ~= currentWaypoint then currentWaypoint = closestIndex else currentWaypoint = currentWaypoint + 1 end positionHistory = {} walkingToWaypoint = false walkAttemptTimer = 0 removeBodyVelocity(hrp) removeAlignPosition() isTweening = false stuckCheckWaypoint = nil stuckCheckStartDistance = nil stuckCheckTimer = 0 task.wait(0.5) return end end end
+            if isTweening then
+                noclip()
+                waterTweenActive = waterTweenActive or (Settings.WaterTweenEnabled and isAboveWater(currentPos))
+                if alignPosition then alignPosition.MaxVelocity = getRandomizedSpeed(WALK_SPEED) end
+                if stuckCheckStartDistance == nil then stuckCheckStartDistance = distance stuckCheckTimer = 0 end
+                stuckCheckTimer = stuckCheckTimer + deltaTime
+                if stuckCheckTimer > 5.0 then local progressMade = stuckCheckStartDistance - distance if progressMade < 1 then isTweening = false hum:ChangeState(Enum.HumanoidStateType.Running) removeAlignPosition() stuckCheckTimer = 0 else stuckCheckStartDistance = distance stuckCheckTimer = 0 end end
+                return
+            end
+            if tick() - lastDecisionTick > 0.15 then
+                lastDecisionTick = tick()
+                local baseWalkSpeed = Settings.WalkSpeedEnabled and Settings.WalkSpeed or WALK_SPEED
+                local walkSpeed = baseWalkSpeed
+                local goldFound = false
+                local nearbyParts = workspace:GetPartBoundsInRadius(hrp.Position, 2) for _, part in pairs(nearbyParts) do local nameMatch = part.Name:lower():find("gold node") or (part.Parent and part.Parent.Name:lower():find("gold node")) if nameMatch then goldFound = true break end end
+                if not goldFound then local targetParts = workspace:GetPartBoundsInRadius(target, 2) for _, part in pairs(targetParts) do local nameMatch = part.Name:lower():find("gold node") or (part.Parent and part.Parent.Name:lower():find("gold node")) if nameMatch then goldFound = true break end end end
+                if goldFound then walkSpeed = NEAR_GOLD_SPEED end
+                cachedWalkSpeed = getRandomizedSpeed(walkSpeed)
+
+                cachedShouldTween = false
+                cachedTweenReason = ""
+
+                if Settings.TweenOnly then
+                    cachedShouldTween = true
+                    cachedTweenReason = "Forced"
+                else
+                    local heightDiff = target.Y - currentPos.Y
+                    local horizontalDist = math.sqrt((target.X - currentPos.X)^2 + (target.Z - currentPos.Z)^2)
+                    local wouldHitTerrain, hitPoint = wouldTweenHitTerrain(currentPos, target)
+
+                    if wouldHitTerrain then cachedShouldTween = false elseif heightDiff < -2 then cachedShouldTween = false else
+                        local pathClear, hitPos = isPathClearToTarget(currentPos, target)
+                        if not pathClear then cachedShouldTween = true cachedTweenReason = "Path blocked" end
+                        if heightDiff > 6 and horizontalDist < 10 then cachedShouldTween = true cachedTweenReason = "Steep climb" end
+                        local hasGround, groundDistance = hasGroundBeneath(target)
+                        if not hasGround or groundDistance > 15 then cachedShouldTween = true cachedTweenReason = "No ground" end
+                        if isAboveWater(target) then cachedShouldTween = true cachedTweenReason = "Water" waterTweenActive = true end
+                        local directionToTarget = (target - currentPos).Unit
+                        local rayToTarget = workspace:Raycast(currentPos, directionToTarget * distance, rayParams)
+                        if rayToTarget and rayToTarget.Instance and not rayToTarget.Instance:IsDescendantOf(plr.Character) then cachedShouldTween = true cachedTweenReason = "Wall" end
+                    end
+                end
+            end
+
+            if walkingToWaypoint then
+                walkAttemptTimer = walkAttemptTimer + deltaTime
+                if walkAttemptTimer > maxWalkAttemptTime then
+                    local horizontalDist = math.sqrt((target.X - currentPos.X)^2 + (target.Z - currentPos.Z)^2)
+                    local startDist = (Vector3.new(targetPos.X, currentPos.Y, targetPos.Z) - currentPos).Magnitude
+                    if startDist > horizontalDist - 5 then cachedShouldTween = true cachedTweenReason = "Stuck walking" walkAttemptTimer = 0 end
+                end
+            end
+
+            hum.WalkSpeed = Settings.WalkSpeed or cachedWalkSpeed
+
+            if cachedShouldTween then
+                if cachedTweenReason == "Water" then waterTweenActive = true end
+                walkingToWaypoint = false walkAttemptTimer = 0 stuckCheckStartDistance = distance stuckCheckTimer = 0
+                tweenToWaypoint(hrp, hum, target, cachedWalkSpeed)
+            else
+                if not walkingToWaypoint then walkingToWaypoint = true walkAttemptTimer = 0 end
+                walkToWaypoint(hrp, hum, target, cachedWalkSpeed)
+            end
+        end)
+    end
+
     local goldNoclipActive = false
     do
         local old = __V_RUNTIME.connections["goldNoclip"]
@@ -1982,6 +2339,9 @@ local function loadWaypoints()
         stuckCheckStartDistance = nil
         stuckCheckTimer = 0
         isWaitingForWaypoint = false
+        isWaitingForDelay = false
+        delayStartTime = 0
+        lastFramePos = nil
     end
 
     function startGoldCircuit()
@@ -2017,9 +2377,75 @@ local function loadWaypoints()
         end
         startMovementEngine()
 
+        if Settings.GoldAutoEquip then
+            startGoldEquipManager()
+        end
+
         task.spawn(function()
             while Settings.GoldCircuitEnabled do task.wait(0.5) end
             goldActive = false
+        end)
+    end
+
+    do
+        WaypointUI:AddLabel("Gold Farm")
+        WaypointUI:AddToggle("Start Tween", false, function(v)
+            Settings.GoldCircuitEnabled = v
+            HomeSync(v)
+            if v then
+                startGoldCircuit()
+            else
+                stopGoldCircuit()
+            end
+        end)
+        WaypointUI:AddSlider("Tween Speed", 1, GOLD_SPEED_MAX, math.clamp(tonumber(Settings.GoldSpeed) or 16, 1, GOLD_SPEED_MAX), 1, function(v)
+            Settings.GoldSpeed = math.clamp(tonumber(v) or 16, 1, GOLD_SPEED_MAX)
+            WALK_SPEED = Settings.GoldSpeed
+        end)
+        WaypointUI:AddSlider("Gold Delay", 0, 2, math.max(tonumber(Settings.GoldDelay) or 0, 0), 0.01, function(v)
+            Settings.GoldDelay = math.max(tonumber(v) or 0, 0)
+        end)
+        WaypointUI:AddToggle("Gold Wait Until Mined", Settings.GoldWaitUntilMined, function(v)
+            Settings.GoldWaitUntilMined = v == true
+        end)
+        WaypointUI:AddSlider("Gold Max Wait", 3, 60, Settings.GoldMaxWait, 1, function(v)
+            Settings.GoldMaxWait = v
+        end)
+        WaypointUI:AddSlider("Gold Detect Range", 5, 80, Settings.GoldDetectRange, 1, function(v)
+            Settings.GoldDetectRange = v
+        end)
+        WaypointUI:AddToggle("Visual Waypoints", false, function(v)
+            Settings.GoldVisual = v
+            updateVisualNodes()
+        end)
+        WaypointUI:AddToggle("Tween Only (Recommended)", false, function(v)
+            Settings.TweenOnly = v
+        end)
+    end
+
+    do
+        WaypointUI:AddButton("5NodeTween", function()
+            Settings.recordedPositions = {
+                { Y = -3.000000476837158, X = 950.5995483398438, waitTime = 1.04, Z = -1387.773681640625 },
+                { Y = -2.826885938644409, X = 969.7044067382813, waitTime = 1.04, Z = -1409.90087890625 },
+                { Y = -2.7845659255981447, X = 948.4840698242188, waitTime = 1.04, Z = -1432.767578125 },
+                { Y = -1.1912038326263428, X = 912.9176635742188, waitTime = 1.04, Z = -1426.2274169921876 },
+                { Y = -3.000000238418579, X = 918.389892578125, waitTime = 1.04, Z = -1396.9947509765626 },
+            }
+
+            if updateVisualNodes then updateVisualNodes() end
+            if WaypointUI.Options.WaypointDropdown and WaypointUI.getWaypointList then
+                WaypointUI.Options.WaypointDropdown:SetValues(WaypointUI.getWaypointList())
+                WaypointUI.Options.WaypointDropdown:SetValue("None")
+            end
+        end)
+
+        WaypointUI:AddToggle("Start5NodeFarm", false, function(v)
+            Settings.GoldCircuitEnabled = v
+            if WaypointUI.Registry["Start Tween"] and WaypointUI.Registry["Start Tween"].SetValue then
+                WaypointUI.Registry["Start Tween"].SetValue(v)
+            end
+            if v then startGoldCircuit() else stopGoldCircuit() end
         end)
     end
 
@@ -2027,6 +2453,7 @@ end
 local okW, errW = pcall(loadWaypoints)
 if not okW then
     warn("[Hub] Waypoints: " .. tostring(errW))
+    TabWaypoints:AddLabel("Error: " .. tostring(errW))
 end
 
 do
@@ -2051,10 +2478,6 @@ do
 
     StatsActions.toggleRoute = function()
         local value = not Settings.GoldCircuitEnabled
-        if value and not (startMovementEngine and tweenToWaypoint and updateVisualNodes) then
-            warn("[Vtoby] The Route module did not load, so the route cannot start")
-            return
-        end
         if value then
             setGoldFarm(true)
             Settings.GoldCircuitEnabled = true
@@ -2072,6 +2495,7 @@ if okW then
         local Players = game:GetService("Players")
         local UIS = game:GetService("UserInputService")
         local RunService = game:GetService("RunService")
+        local HttpService = game:GetService("HttpService")
         local plr = Players.LocalPlayer
 
         Settings = Settings or {}
@@ -2206,7 +2630,7 @@ if okW then
             V_BANTO.lastSeatSpeed = seat.AssemblyLinearVelocity.Magnitude
         end
 
-        Hub.Track(RunService.Heartbeat:Connect(function()
+        RunService.Heartbeat:Connect(function()
 
             do
                 local hB = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
@@ -2227,7 +2651,7 @@ if okW then
                 seatBV.Velocity = Vector3.new(0, 0, 0)
                 bantoVy = 0
             end
-        end))
+        end)
 
         function tweenToWaypoint(hrp, hum, target, speed)
             if isBantoSeated(hum) then
@@ -2655,6 +3079,7 @@ if okW then
                             end
                         end
                     end
+                    local currentAboveWater = Settings.WaterTweenEnabled and (isAboveWater(currentPos) or isAboveWater(target))
                     local nextAboveWater = false
                     local nextPosData = Settings.recordedPositions[nextIndex]
                     if nextPosData then local nextVec = Vector3.new(nextPosData.X, nextPosData.Y, nextPosData.Z) nextAboveWater = Settings.WaterTweenEnabled and isAboveWater(nextVec) end
@@ -2774,6 +3199,76 @@ if okW then
             if updateVisualNodes then pcall(updateVisualNodes) end
         end
 
+        local function addPointHere()
+            local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp then return nil end
+            if not Settings.recordedPositions then Settings.recordedPositions = {} end
+            local idx = vAddPoint(hrp.Position.X, hrp.Position.Y, hrp.Position.Z)
+            refreshVisuals()
+            return idx
+        end
+
+        local recordRunning = false
+        local function startRecord()
+            Settings.recordingPath = true
+            if recordRunning then return end
+            recordRunning = true
+            task.spawn(function()
+                local lastAdd = 0
+                while Settings.recordingPath do
+                    local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+                    if hrp then
+                        if not Settings.recordedPositions then Settings.recordedPositions = {} end
+                        local gap = tonumber(Settings.RoutePointGap) or 2
+                        local lastPos = vRefPoint()
+                        local shouldAdd = true
+                        if lastPos then
+                            local dist = (Vector3.new(lastPos.X, lastPos.Y, lastPos.Z) - hrp.Position).Magnitude
+                            if gap > 0 then
+                                if dist < gap then shouldAdd = false end
+                            else
+                                if dist < 2 or tick() - lastAdd < 1 then shouldAdd = false end
+                            end
+                        end
+                        if shouldAdd then
+                            lastAdd = tick()
+                            vAddPoint(hrp.Position.X, hrp.Position.Y, hrp.Position.Z)
+                            refreshVisuals()
+                        end
+                    end
+                    task.wait(0.1)
+                end
+                recordRunning = false
+            end)
+        end
+        local function stopRecord() Settings.recordingPath = false end
+
+        local function undoPoint()
+            local t = Settings.recordedPositions
+            if not (t and #t > 0) then return end
+            local at = math.floor(tonumber(Settings.InsertAt) or 0)
+            if at >= 2 and at <= #t then
+                table.remove(t, at - 1)
+                Settings.InsertAt = at - 1
+                if currentWaypoint and currentWaypoint >= at then currentWaypoint = currentWaypoint - 1 end
+                if vInsertRepaint then pcall(vInsertRepaint) end
+            else
+                table.remove(t)
+            end
+            refreshVisuals()
+        end
+        local function reverseRoute()
+            local t = Settings.recordedPositions
+            if t and #t > 1 then
+                local r = {}
+                for i = #t, 1, -1 do r[#r + 1] = t[i] end
+                Settings.recordedPositions = r
+                currentWaypoint = 1
+                routeDir = 1
+                refreshVisuals()
+            end
+        end
+
         local conns = {}
         do
             local clickStart
@@ -2809,25 +3304,56 @@ if okW then
             local lastPos
             while aliveAddon do
                 task.wait(2)
-                Hub.Try("Route dots refresh", function()
-                    if Settings.GoldVisual and #(Settings.recordedPositions or {}) > (tonumber(Settings.RouteMaxDots) or 300) then
-                        local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-                        if hrp and (not lastPos or (hrp.Position - lastPos).Magnitude > 30) then
-                            lastPos = hrp.Position
-                            refreshVisuals()
-                        end
+                if Settings.GoldVisual and #(Settings.recordedPositions or {}) > (tonumber(Settings.RouteMaxDots) or 300) then
+                    local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+                    if hrp and (not lastPos or (hrp.Position - lastPos).Magnitude > 30) then
+                        lastPos = hrp.Position
+                        refreshVisuals()
                     end
-                end)
+                end
             end
         end)
+
+        local PRESET_DIR = "VtobyData/presets"
+        local PRESET_KEYS = { "RoutePointGap", "RoutePingPong", "RouteClickAdd", "RouteLightVisuals", "RouteMaxDots",
+        "RouteLift", "RouteVGain", "RouteMaxVY", "RouteSmooth", "RouteBanto", "GoldSpeed" }
+        local BUILTIN = {
+            ["Banto Gold Farm"] = { RoutePointGap = 2, RoutePingPong = false, RouteClickAdd = false, RouteLightVisuals = false,
+            RouteMaxDots = 300, RouteLift = 0, RouteVGain = 8, RouteMaxVY = 19, RouteSmooth = 0, RouteBanto = true, GoldSpeed = 19 },
+        }
+        local refreshers = {}
+        local function repaintAll()
+            for _, fn in ipairs(refreshers) do pcall(fn) end
+        end
+        local function ensureDir()
+            pcall(function()
+                if not isfolder("VtobyData") then makefolder("VtobyData") end
+                if not isfolder(PRESET_DIR) then makefolder(PRESET_DIR) end
+            end)
+        end
+        local function applyPreset(data)
+            for _, key in ipairs(PRESET_KEYS) do
+                local v = data[key]
+                if v ~= nil then
+                    Settings[key] = v
+                    if key == "GoldSpeed" then
+                        Settings.GoldSpeed = math.clamp(tonumber(v) or 19, 1, GOLD_SPEED_MAX or 32)
+                        WALK_SPEED = Settings.GoldSpeed
+                    end
+                end
+            end
+            routeDir = 1
+            repaintAll()
+            refreshVisuals()
+        end
 
         local bantoStatus = "-"
         local okPk, Pk = pcall(function() return Disc.get("Packets") end)
         if not okPk then Pk = nil end
 
-        local function findMountIn(hrp, radius)
+        local function findMount(hrp)
             local best, bestSeat, bestScore
-            for _, part in ipairs(workspace:GetPartBoundsInRadius(hrp.Position, radius)) do
+            for _, part in ipairs(workspace:GetPartBoundsInRadius(hrp.Position, 80)) do
                 if part:IsA("Seat") or part:IsA("VehicleSeat") then
                     local model = part:FindFirstAncestorOfClass("Model")
                     if model and not Players:GetPlayerFromCharacter(model)
@@ -2840,17 +3366,6 @@ if okW then
             return best, bestSeat
         end
 
-        local function findMount(hrp)
-            for _, radius in ipairs({ 80, 250 }) do
-                local model, seat = findMountIn(hrp, radius)
-                if model then return model, seat end
-            end
-        end
-
-        local function seatIsFree(seat)
-            return seat ~= nil and seat.Parent ~= nil and (seat:IsA("Seat") or seat:IsA("VehicleSeat")) and seat.Occupant == nil
-        end
-
         local function tryRemount(hum, hrp)
             local model, seat
 
@@ -2858,16 +3373,12 @@ if okW then
             pcall(restoreCollision)
 
             local ls = V_BANTO.lastSeat
-            if seatIsFree(ls) and V_BANTO.last then
+            if ls and ls.Parent and (ls:IsA("Seat") or ls:IsA("VehicleSeat")) and ls.Occupant == nil then
                 model, seat = V_BANTO.last, ls
             else
                 model, seat = findMount(hrp)
             end
-            if not model or not seat then return "no free Banto seat within 250 studs" end
-
-            pcall(function() seat.Disabled = false end)
-            pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end)
-            pcall(function() hum.Sit = false end)
+            if not model then return "no Banto with a seat nearby (80 studs)" end
             if fireproximityprompt then
                 for _, d in ipairs(model:GetDescendants()) do
                     if d:IsA("ProximityPrompt") then
@@ -2905,11 +3416,8 @@ if okW then
         task.spawn(function()
             local lastTry = 0
             local prevSeated = false
-            local shownStatus
-            local attempting, attemptStart, attemptNumber = false, 0, 0
             while aliveAddon do
                 task.wait(0.5)
-                Hub.Try("Banto remount", function()
                 if Settings.RouteBanto then
                     local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
                     local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
@@ -2924,28 +3432,436 @@ if okW then
                         prevSeated = seatedNow
                         if hum.SeatPart then
                             bantoStatus = "mounted"
-                        elseif tick() - lastTry > 1.5 and (not attempting or tick() - attemptStart > 8) then
-                            -- each attempt runs in its own thread: if one call never returns,
-                            -- the watchdog above releases the lock after 8 s and the next attempt starts
+                        elseif tick() - lastTry > 1.5 then
                             lastTry = tick()
-                            attempting, attemptStart = true, tick()
-                            attemptNumber = attemptNumber + 1
-                            local number = attemptNumber
-                            task.spawn(function()
-                                local ok, msg = pcall(tryRemount, hum, hrp)
-                                bantoStatus = ok and tostring(msg) or ("error: " .. tostring(msg))
-                                if number == attemptNumber then attempting = false end
-                            end)
-                        end
-                        if bantoStatus ~= shownStatus then
-                            shownStatus = bantoStatus
-                            print("[Vtoby-BANTO] " .. bantoStatus)
+                            local ok, msg = pcall(tryRemount, hum, hrp)
+                            bantoStatus = ok and tostring(msg) or ("error: " .. tostring(msg))
                         end
                     end
                 end
-                end)
             end
         end)
+
+        local function debugBanto()
+            local out = {}
+            local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+            local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+            if hum then
+                local sp = hum.SeatPart
+                out[#out + 1] = "SeatPart: " .. (sp and (sp.ClassName .. " / " .. sp:GetFullName()) or "none")
+            end
+            if Pk then
+                local names = {}
+                for name in pairs(Pk) do
+                    local n = tostring(name):lower()
+                    if n:find("mount") or n:find("ride") or n:find("saddle") or n:find("seat") or n:find("sit") or n:find("interact") then
+                        names[#names + 1] = tostring(name)
+                    end
+                end
+                table.sort(names)
+                out[#out + 1] = "Packets: " .. (#names > 0 and table.concat(names, ", ") or "none")
+            else
+                out[#out + 1] = "Packets: could not load the module"
+            end
+            if hrp then
+                for _, part in ipairs(workspace:GetPartBoundsInRadius(hrp.Position, 80)) do
+                    if part:IsA("Seat") or part:IsA("VehicleSeat") then
+                        local model = part:FindFirstAncestorOfClass("Model")
+                        local attrs, prompts = {}, {}
+                        if model then
+                            for k, v in pairs(model:GetAttributes()) do attrs[#attrs + 1] = k .. "=" .. tostring(v) end
+                            for _, d in ipairs(model:GetDescendants()) do if d:IsA("ProximityPrompt") then prompts[#prompts + 1] = d.ActionText end end
+                        end
+                        out[#out + 1] = string.format("Seat %s in %s (%s) | attrs: %s | prompts: %s",
+                            part.ClassName, model and model.Name or "?", model and model.Parent and model.Parent.Name or "?",
+                        table.concat(attrs, ","), table.concat(prompts, ","))
+                    end
+                end
+            end
+            local text = table.concat(out, "\n")
+            local ok = setclipboard and pcall(setclipboard, text)
+            if not ok and writefile then pcall(writefile, "VtobyData/banto_debug.txt", text) end
+            bantoStatus = ok and "debug copied" or "debug saved to VtobyData/banto_debug.txt"
+        end
+
+        local TH = Hub.Theme
+        local C_BTN, C_ON = TH.surface2, TH.on
+        local scroll = TabRoute.Scroll
+
+        local function nextOrder() return TabRoute:NextOrder() end
+
+        local function header(text)
+            local l = Instance.new("TextLabel")
+            l.LayoutOrder = nextOrder()
+            l.Size = UDim2.new(1, 0, 0, 26)
+            l.BackgroundTransparency = 1
+            l.Text = text
+            l.TextColor3 = TH.accent
+            l.Font = Enum.Font.GothamSemibold
+            l.TextSize = 12
+            l.TextXAlignment = Enum.TextXAlignment.Left
+            l.Parent = scroll
+            return l
+        end
+
+        local function infoLabel()
+            local l = Instance.new("TextLabel")
+            l.LayoutOrder = nextOrder()
+            l.Size = UDim2.new(1, 0, 0, 20)
+            l.BackgroundTransparency = 1
+            l.Text = ""
+            l.TextColor3 = TH.muted
+            l.Font = Enum.Font.Gotham
+            l.TextSize = 11
+            l.TextXAlignment = Enum.TextXAlignment.Left
+            l.TextTruncate = Enum.TextTruncate.AtEnd
+            l.Parent = scroll
+            return l
+        end
+
+        local function button(text, fn)
+            local b = Instance.new("TextButton")
+            b.LayoutOrder = nextOrder()
+            b.Size = UDim2.new(1, 0, 0, 34)
+            b.BackgroundColor3 = C_BTN
+            b.BorderSizePixel = 0
+            b.AutoButtonColor = false
+            b.Text = text
+            b.TextColor3 = TH.text
+            b.Font = Enum.Font.GothamMedium
+            b.TextSize = 12
+            b.Parent = scroll
+            Hub.Corner(b, 8)
+            Hub.Outline(b, TH.stroke, 1)
+            Hub.OnTap(b, function() pcall(fn) end)
+            return b
+        end
+
+        local function toggle(label, key, onChange)
+            local reg = TabRoute:AddToggle(label, Settings[key] and true or false, function(value)
+                Settings[key] = value
+                if onChange then pcall(onChange, value) end
+            end)
+            table.insert(refreshers, function() reg.SetValue(Settings[key] and true or false) end)
+        end
+
+        local function fieldRow(labelText, labelScale)
+            local f = Instance.new("Frame")
+            f.LayoutOrder = nextOrder()
+            f.Size = UDim2.new(1, 0, 0, 36)
+            f.BackgroundColor3 = TH.surface
+            f.BorderSizePixel = 0
+            f.Parent = scroll
+            Hub.Corner(f, 8)
+            local l = Instance.new("TextLabel")
+            l.Size = UDim2.new(labelScale, 0, 1, 0)
+            l.Position = UDim2.fromOffset(10, 0)
+            l.BackgroundTransparency = 1
+            l.Text = labelText
+            l.TextColor3 = TH.text
+            l.Font = Enum.Font.Gotham
+            l.TextSize = 12
+            l.TextXAlignment = Enum.TextXAlignment.Left
+            l.TextTruncate = Enum.TextTruncate.AtEnd
+            l.Parent = f
+            return f
+        end
+
+        local function styleField(tb)
+            tb.BackgroundColor3 = TH.surface2
+            tb.BorderSizePixel = 0
+            tb.TextColor3 = TH.text
+            tb.PlaceholderColor3 = TH.muted
+            tb.Font = Enum.Font.GothamMedium
+            tb.TextSize = 12
+            tb.ClearTextOnFocus = false
+            Hub.Corner(tb, 6)
+            Hub.Outline(tb, TH.stroke, 1)
+        end
+
+        local function number(label, key, min, max, onChange)
+            local f = fieldRow(label, 0.55)
+            local tb = Instance.new("TextBox")
+            tb.Size = UDim2.new(0.4, -10, 1, -10)
+            tb.Position = UDim2.new(0.6, 0, 0, 5)
+            styleField(tb)
+            tb.Parent = f
+            local function paint()
+                tb.Text = tostring(math.floor((tonumber(Settings[key]) or 0) * 1000 + 0.5) / 1000)
+            end
+            paint()
+            table.insert(refreshers, paint)
+            tb.FocusLost:Connect(function()
+                local n = tonumber(tb.Text)
+                if n then
+                    Settings[key] = math.clamp(n, min, max)
+                    if onChange then pcall(onChange, Settings[key]) end
+                end
+                paint()
+            end)
+            return tb, paint
+        end
+
+        local function textInput(label)
+            local f = fieldRow(label, 0.34)
+            local tb = Instance.new("TextBox")
+            tb.Size = UDim2.new(0.62, -10, 1, -10)
+            tb.Position = UDim2.new(0.38, 0, 0, 5)
+            styleField(tb)
+            tb.PlaceholderText = "..."
+            tb.Parent = f
+            return tb
+        end
+
+        local info = infoLabel()
+        local function say(t) info.Text = t end
+        task.spawn(function()
+            while aliveAddon do
+                if scroll.Visible then
+                    local ins = math.floor(tonumber(Settings.InsertAt) or 0)
+                    info.Text = ("Points: %d | Current WP: %d | Banto: %s%s"):format(#(Settings.recordedPositions or {}), currentWaypoint or 0, bantoStatus .. (V_BANTO.lastDismount and (" | last dismount: " .. V_BANTO.lastDismount) or ""),
+                    ins >= 1 and (" | Inserting at #" .. ins) or "")
+                end
+                task.wait(0.5)
+            end
+        end)
+
+        header("Route Setting")
+        number("Point gap (studs)", "RoutePointGap", 0, 20)
+        number("Follow speed", "GoldSpeed", 1, GOLD_SPEED_MAX or 32, function(v)
+            WALK_SPEED = v
+        end)
+        toggle("Move on Banto / Auto Remount", "RouteBanto")
+        toggle("Loop back & forth", "RoutePingPong", function() routeDir = 1 end)
+        toggle("Add points by mouse click", "RouteClickAdd")
+        toggle("Visual Waypoints", "GoldVisual", function() refreshVisuals() end)
+        toggle("Lightweight visuals", "RouteLightVisuals", function() refreshVisuals() end)
+        toggle("Line style (dots + lines)", "RouteLineStyle", function() refreshVisuals() end)
+        number("Max dots on screen", "RouteMaxDots", 20, 1000, function() refreshVisuals() end)
+        number("Base lift above path", "RouteLift", 0, 10)
+        number("Vertical gain", "RouteVGain", 0, 20)
+        number("Max vertical speed", "RouteMaxVY", 1, 60)
+        number("Smoothing", "RouteSmooth", 0, 0.95)
+
+        header("Fixed Points (markers + automatic path)")
+        Settings.KeyPoints = Settings.KeyPoints or {}
+        if Settings.KeyFollowGround == nil then Settings.KeyFollowGround = false end
+        if Settings.KeyClose == nil then Settings.KeyClose = false end
+        if Settings.KeyGap == nil then Settings.KeyGap = 2 end
+        if Settings.KeyHover == nil then Settings.KeyHover = 3 end
+
+        local keyFolder = workspace:FindFirstChild("_KEY_POINTS")
+        if keyFolder then keyFolder:Destroy() end
+        keyFolder = Instance.new("Folder")
+        keyFolder.Name = "_KEY_POINTS"
+        keyFolder.Parent = workspace
+
+        local keyInfo = infoLabel()
+        local function keyRedraw()
+            keyFolder:ClearAllChildren()
+            for i, k in ipairs(Settings.KeyPoints) do
+                local part = Instance.new("Part")
+                part.Anchored = true
+                part.CanCollide = false
+                part.CanQuery = false
+                part.CanTouch = false
+                part.CastShadow = false
+                part.Shape = Enum.PartType.Ball
+                part.Size = Vector3.new(1, 1, 1)
+                part.Material = Enum.Material.Neon
+                part.Color = Color3.fromRGB(255, 200, 70)
+                part.Position = Vector3.new(k.X, k.Y, k.Z)
+                part.Parent = keyFolder
+                local bg = Instance.new("BillboardGui")
+                bg.Size = UDim2.new(0, 40, 0, 16)
+                bg.StudsOffset = Vector3.new(0, 1.6, 0)
+                bg.AlwaysOnTop = true
+                bg.Parent = part
+                local tl = Instance.new("TextLabel")
+                tl.Size = UDim2.new(1, 0, 1, 0)
+                tl.BackgroundTransparency = 1
+                tl.Text = "P" .. i
+                tl.TextColor3 = Color3.new(1, 1, 1)
+                tl.TextStrokeTransparency = 0.3
+                tl.Font = Enum.Font.GothamBold
+                tl.TextSize = 12
+                tl.Parent = bg
+            end
+            keyInfo.Text = "Fixed points placed: " .. #Settings.KeyPoints
+        end
+        keyRedraw()
+
+        local function placeKeyPoint()
+            local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp then return end
+            table.insert(Settings.KeyPoints, { X = hrp.Position.X, Y = hrp.Position.Y, Z = hrp.Position.Z })
+            keyRedraw()
+        end
+
+        local function generateKeyPath()
+            local kp = Settings.KeyPoints
+            if #kp < 2 then keyInfo.Text = "Place at least 2 fixed points" return end
+            local gap = math.max(0.5, tonumber(Settings.KeyGap) or 2)
+            local hover = tonumber(Settings.KeyHover) or 3
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            local ex = { keyFolder }
+            if plr.Character then table.insert(ex, plr.Character) end
+            for _, nm in ipairs({ "GoldNodes", "_ROUTE_DOTS", "_ROUTE_LINES" }) do
+                local x = workspace:FindFirstChild(nm)
+                if x then table.insert(ex, x) end
+            end
+            params.FilterDescendantsInstances = ex
+
+            local pts = {}
+            local nSeg = Settings.KeyClose and #kp or (#kp - 1)
+            for sIdx = 1, nSeg do
+                local a, b = kp[sIdx], kp[sIdx % #kp + 1]
+                local A, B = Vector3.new(a.X, a.Y, a.Z), Vector3.new(b.X, b.Y, b.Z)
+                local n = math.max(1, math.ceil((B - A).Magnitude / gap))
+                for i = (sIdx == 1 and 0 or 1), n do
+                    local P = A:Lerp(B, i / n)
+
+                    if Settings.KeyFollowGround and i ~= 0 and i ~= n then
+                        local hit = workspace:Raycast(P + Vector3.new(0, 10, 0), Vector3.new(0, -20, 0), params)
+                        if hit then P = hit.Position + Vector3.new(0, hover, 0) end
+                    end
+                    pts[#pts + 1] = P
+                end
+            end
+
+            for _, P in ipairs(pts) do vAddPoint(P.X, P.Y, P.Z) end
+            Settings.KeyPoints = {}
+            keyRedraw()
+            Settings.needsDropdownUpdate = true
+            refreshVisuals()
+            keyInfo.Text = "Path added: " .. #pts .. " waypoints"
+        end
+
+        button("Place fixed point here", placeKeyPoint)
+        button("Generate path from fixed points", generateKeyPath)
+        button("Remove last fixed point", function()
+            table.remove(Settings.KeyPoints)
+            keyRedraw()
+        end)
+        button("Clear all fixed points", function()
+            Settings.KeyPoints = {}
+            keyRedraw()
+        end)
+        number("Separacion entre waypoints (studs)", "KeyGap", 0.5, 20)
+        toggle("Follow the ground (raycast)", "KeyFollowGround")
+        number("Height above ground", "KeyHover", 0, 15)
+        toggle("Close loop (last to first)", "KeyClose")
+
+        header("Insert Points Mid-Route")
+        local insBox, insPaint = number("Insert from # (0 = at the end)", "InsertAt", 0, 100000)
+        vInsertRepaint = function()
+            if insBox and not insBox:IsFocused() then insPaint() end
+        end
+
+        insBox:GetPropertyChangedSignal("Text"):Connect(function()
+            if insBox:IsFocused() then
+                local n = tonumber(insBox.Text)
+                if n then Settings.InsertAt = math.clamp(math.floor(n), 0, 100000) end
+            end
+        end)
+        button("Insert after the WP nearest to me", function()
+            local t = Settings.recordedPositions
+            local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+            if not (t and #t > 0 and hrp) then return end
+            local best, bd = 1, math.huge
+            for i, pt in ipairs(t) do
+                local d = (Vector3.new(pt.X, pt.Y, pt.Z) - hrp.Position).Magnitude
+                if d < bd then bd, best = d, i end
+            end
+            Settings.InsertAt = best + 1
+            insPaint()
+            say(("New points are inserted from #%d (after WP %d)"):format(best + 1, best))
+        end)
+        button("Append to the end again", function()
+            Settings.InsertAt = 0
+            insPaint()
+            say("New points are appended to the end")
+        end)
+
+        header("Button Route")
+        local recBtn
+        recBtn = button("Start record", function()
+            if Settings.recordingPath then
+                stopRecord()
+                recBtn.Text = "Start record"
+                recBtn.BackgroundColor3 = C_BTN
+            else
+                startRecord()
+                recBtn.Text = "Stop record"
+                recBtn.BackgroundColor3 = C_ON
+            end
+        end)
+        button("Undo last point", undoPoint)
+        button("Reverse route", reverseRoute)
+
+        local nameBox = textInput("Name")
+        local function cleanName()
+            return (tostring(nameBox.Text or ""):gsub("[^%w _%-]", ""))
+        end
+        button("Save route (by name)", function()
+            local n = cleanName()
+            if n == "" then n = "Route_" .. os.date("%H%M%S") end
+            local ok = pcall(saveCurrentPath, n)
+            say(ok and ("Route saved: " .. n) or "Failed to save route")
+        end)
+        button("Load route (by name)", function()
+            local n = cleanName()
+            if n == "" then say("Enter the route name") return end
+            if loadPath(n) then
+                currentWaypoint = 1
+                routeDir = 1
+                refreshVisuals()
+                say("Route loaded: " .. n .. " (" .. #Settings.recordedPositions .. " points)")
+            else
+                say("Route not found: " .. n)
+            end
+        end)
+
+        header("Route Preset / Profiles")
+        button("Save preset (by name, with route)", function()
+            local n = cleanName()
+            if n == "" then say("Enter a name") return end
+            local data = {}
+            for _, key in ipairs(PRESET_KEYS) do data[key] = Settings[key] end
+            ensureDir()
+            local ok = pcall(function()
+                writefile(PRESET_DIR .. "/" .. n .. ".json", HttpService:JSONEncode({ settings = data, positions = Settings.recordedPositions or {} }))
+            end)
+            say(ok and ("Preset saved: " .. n) or "Failed to save preset")
+        end)
+        button("Load preset (by name)", function()
+            local n = cleanName()
+            if n == "" then say("Enter the preset name") return end
+            local data = BUILTIN[n]
+            if not data then
+                local ok, decoded = pcall(function() return HttpService:JSONDecode(readfile(PRESET_DIR .. "/" .. n .. ".json")) end)
+                if not ok or type(decoded) ~= "table" then say("Preset not found: " .. n) return end
+                data = decoded.settings or {}
+                local cleanPos = vNormalizePositions(decoded)
+                if cleanPos then
+                    Settings.recordedPositions = cleanPos
+                    currentWaypoint = 1
+                    Settings.GoldVisual = true
+                    pcall(function() if updateVisualNodes then updateVisualNodes() end end)
+                end
+            end
+            applyPreset(data)
+            say("Preset loaded: " .. n)
+        end)
+        button("Built-in preset: Banto Gold Farm", function()
+            nameBox.Text = "Banto Gold Farm"
+            applyPreset(BUILTIN["Banto Gold Farm"])
+            say("Preset loaded: Banto Gold Farm")
+        end)
+
+        header("Banto")
+        button("Banto debug (copy)", debugBanto)
 
         table.insert(Hub.OnClose, function()
             aliveAddon = false
@@ -2955,12 +3871,22 @@ if okW then
     end)
     if not okR then
         warn("[Hub] Route: " .. tostring(errR))
+        TabRoute:AddLabel("Error: " .. tostring(errR))
     end
 end
 
+local booStatusLabel = TabBoo:AddLabel("Boo Lite: iniciando...")
+do
+    local row = booStatusLabel.Parent
+    if row then row.Size = UDim2.new(1, 0, 0, 58) end
+    booStatusLabel.TextSize = 11
+    booStatusLabel.TextYAlignment = Enum.TextYAlignment.Top
+end
+local function booStatus(t) pcall(function() booStatusLabel.Text = tostring(t) end) end
 local function loadBoo()
 
     if getgenv().BooLite then getgenv().BooLite.unload() end
+    booStatus("Boo Lite: waiting for the game to load...")
     if not game:IsLoaded() then game.Loaded:Wait() end
 
     local ReplicatedStorage   = cloneref(game:GetService("ReplicatedStorage"))
@@ -2975,6 +3901,8 @@ local function loadBoo()
     repeat task.wait() until ReplicatedStorage:FindFirstChild("GameLoaded")
 
     local localPlayer = Players.LocalPlayer
+    local mouse = localPlayer:GetMouse()
+    booStatus("Boo Lite: waiting for your character (join the game)...")
     local character = localPlayer.Character or localPlayer.CharacterAdded:Wait()
     local humanoid = character:WaitForChild("Humanoid")
     local humanoidRootPart = character:WaitForChild("HumanoidRootPart")
@@ -2982,16 +3910,19 @@ local function loadBoo()
     do
         local t0 = tick()
         while not ReplicatedStorage:FindFirstChild("GameLoaded") and tick() - t0 < 15 do
+            booStatus("Boo Lite: waiting for GameLoaded...")
             task.wait(0.5)
         end
         t0 = tick()
         while tick() - t0 < 60 do
             if Disc.get("Packets") and Disc.get("GameUtil") and Disc.get("ItemIDS") then break end
+            booStatus("Boo Lite: searching for game modules (Packets / GameUtil / ItemIDS)...")
             task.wait(1)
         end
         if not Disc.get("Packets", true) then
             error("Packets module not found")
         end
+        booStatus("Boo Lite: loading modules...")
     end
     local game_ = ReplicatedStorage:FindFirstChild("Game")
     local Packets      = Disc.get("Packets")
@@ -3068,6 +3999,19 @@ local function loadBoo()
         local c = signal:Connect(fn)
         table.insert(Boo.connections, c)
         return c
+    end
+
+    local function toSet(v)
+        local set = {}
+        if type(v) == "string" then
+            set[v] = true
+        elseif type(v) == "table" then
+            for k, name in pairs(v) do
+                if type(name) == "string" then set[name] = true
+                elseif type(k) == "string" and name == true then set[k] = true end
+            end
+        end
+        return set
     end
 
     local function toList(v, valid)
@@ -3771,7 +4715,7 @@ local function loadBoo()
         end
     end
 
-    connect(RunService.Heartbeat, Hub.Safe("Boo Heartbeat", function()
+    connect(RunService.Heartbeat, function()
         if not character or not character.Parent then return end
         if not humanoid or humanoid.Health <= 0 then return end
         if not humanoidRootPart or not humanoidRootPart.Parent then return end
@@ -3784,9 +4728,9 @@ local function loadBoo()
                 if v < cutoff then state.lastChestItemInteract[k] = nil end
             end
         end
-    end))
+    end)
 
-    connect(RunService.RenderStepped, Hub.Safe("Mine Aura", function()
+    connect(RunService.RenderStepped, function()
         if not character or not character.Parent then return end
         if not humanoid or humanoid.Health <= 0 then return end
         if not humanoidRootPart or not humanoidRootPart.Parent then return end
@@ -3797,7 +4741,7 @@ local function loadBoo()
         else
             flagsT.ismineauraing = false
         end
-    end))
+    end)
 
     connect(localPlayer.CharacterAdded, function(char)
         character = char
@@ -3806,16 +4750,10 @@ local function loadBoo()
         flagsT.eating = false
     end)
 
-    local function supervised(name, flag, loop, cleanup)
-        return function(on)
-            if not on then return end
-            Hub.Supervise(name, loop, function() return Boo.running and flags[flag] end, cleanup)
-        end
-    end
-    Boo.callbacks.autoeat = supervised("Auto Eat", "autoeat", autoEatLoop, function() flagsT.eating = false end)
-    Boo.callbacks.autofarm = supervised("Auto Farm", "autofarm", autoFarmLoop)
-    Boo.callbacks.autocraft = supervised("Auto Craft", "autocraft", autoCraft, function() flagsT.crafting = false end)
-    Boo.callbacks.autocampfire = supervised("Auto Campfire", "autocampfire", autoCampfireLoop)
+    Boo.callbacks.autoeat = function(on) if on then task.spawn(autoEatLoop) end end
+    Boo.callbacks.autofarm = function(on) if on then task.spawn(autoFarmLoop) end end
+    Boo.callbacks.autocraft = function(on) if on then task.spawn(autoCraft) end end
+    Boo.callbacks.autocampfire = function(on) if on then task.spawn(autoCampfireLoop) end end
 
     function Boo.set(name, value)
         if flags[name] == nil then warn("flag inexistente:", name) return end
@@ -3844,6 +4782,7 @@ local function loadBoo()
             .. "\n" .. Disc.spyReport()
     end
 
+    booStatus("Boo Lite: ready")
     notify("Boo Lite cargado")
     return Boo
 end
@@ -3852,22 +4791,84 @@ task.spawn(function()
     local okB, Boo = pcall(loadBoo)
     if not okB or type(Boo) ~= "table" then
         warn("[Hub] Boo Lite: " .. tostring(Boo))
+        booStatus("Boo Lite ERROR: " .. tostring(Boo))
         return
     end
     local flags = Boo.flags
+    local syncs = {}
 
     local GOLD_FLAGS = { "resourceaura", "autoeat", "autofarm", "autoharvest", "autoplant", "autocampfire" }
     StatsActions.setBoo = function(on)
         for _, name in ipairs(GOLD_FLAGS) do pcall(Boo.set, name, on) end
     end
 
+    local function bToggle(label, flag)
+        local reg = TabBoo:AddToggle(label, flags[flag], function(v) Boo.set(flag, v) end)
+        syncs[#syncs + 1] = function() reg.SetValue(flags[flag]) end
+    end
+
+    local function bBox(label, flag, kind)
+        local cur = flags[flag]
+        local txt = type(cur) == "table" and table.concat(cur, ", ") or tostring(cur)
+        TabBoo:AddInput(label, txt, function(t)
+            if t == "" then return end
+            if kind == "number" then
+                local n = tonumber(t)
+                if n then flags[flag] = n end
+            elseif kind == "list" then
+                local list = {}
+                for name in string.gmatch(t, "[^,]+") do
+                    list[#list + 1] = (name:gsub("^%s+", ""):gsub("%s+$", ""))
+                end
+                flags[flag] = list
+            else
+                flags[flag] = t
+            end
+        end)
+    end
+
+    bToggle("Mine Aura", "resourceaura")
+    bBox("Mine range", "resourceaurasize", "number")
+    TabBoo:AddSlider("Mine: targets per swing", 1, 10, flags.resourceauramax or 3, 1, function(v)
+        flags.resourceauramax = v
+    end)
+
+    TabBoo:AddSlider("Mine: timing margin (s)", -0.05, 0.1, flags.resourceaurapad or 0.01, 0.005, function(v)
+        flags.resourceaurapad = v
+    end)
+    bToggle("Mine swing anim", "resourceauraswing")
+    bToggle("Mine: respect tool speed", "resourceaurasync")
+    bToggle("Auto Eat", "autoeat")
+    bBox("Eat threshold", "autoeatthreshold", "number")
+    bBox("Eat items (Bloodfruit, Apple)", "autoeatitem", "list")
+    bToggle("Auto Farm", "autofarm")
+    bToggle("Auto Harvest", "autoharvest")
+    bToggle("Auto Plant", "autoplant")
+    bToggle("Auto Move", "autofarmmove")
+    bBox("Plant items (Bloodfruit, Berry)", "autoplantitem", "list")
+    bBox("Farm range", "autofarmrange", "number")
+    bToggle("Auto Campfire", "autocampfire")
+    bBox("Campfire range", "autocampfirerange", "number")
+    bBox("Campfire items (Leaves, Wood, Log, Coal)", "autocampfireitem", "list")
+    bBox("Campfire threshold (50-250)", "autocampfirethreshold", "number")
+    bToggle("Auto Craft", "autocraft")
+    bBox("Craft item (e.g. Steel)", "autocraftobject", "text")
+    bToggle("Craft by amount", "autocraftuseamount")
+    bBox("Craft amount", "autocraftamount", "number")
+    booStatus("Boo Lite: ready.")
+
     table.insert(Hub.OnClose, function()
         local b = getgenv and getgenv().BooLite
         if b and b.unload then b.unload() end
     end)
 
+    while Boo.running do
+        for _, refresh in ipairs(syncs) do refresh() end
+        task.wait(0.25)
+    end
 end)
 
+local loadLbl = TabFarm:AddLabel("Farm2: searching for game modules...")
 task.spawn(function()
     local okF, errF = pcall(function()
         local Players = game:GetService("Players")
@@ -3902,6 +4903,14 @@ task.spawn(function()
             if not f then f = { ok = 0, fail = 0, note = "", last = 0 } feat[name] = f end
             if ok then f.ok = f.ok + 1 f.last = tick() else f.fail = f.fail + 1 end
             if note then f.note = note end
+        end
+        local function statusText(name)
+            local f = feat[name]
+            if not f then return "waiting..." end
+            local ago = f.last > 0 and (" | last ok " .. math.floor(tick() - f.last) .. "s ago") or ""
+            if f.ok == 0 and f.fail > 0 then return "FAILED: " .. f.note end
+            if f.fail > 0 and tick() - f.last > 30 then return "WARNING: " .. f.note .. " (ok " .. f.ok .. ")" end
+            return "OK x" .. f.ok .. ago .. (f.note ~= "" and (" | " .. f.note) or "")
         end
 
         local F = {
@@ -4533,6 +5542,286 @@ task.spawn(function()
             end
         end)
 
+        local function report()
+            local out = { "=== Vtoby Farm2 diagnostico ===" }
+            for k in pairs(sigs) do out[#out + 1] = ("module %s: %s"):format(k, M[k] and "OK" or "NOT FOUND") end
+            for k, v in pairs(pk) do out[#out + 1] = ("packet %s -> %s"):format(k, tostring(v)) end
+            if M.Packets then
+                local names = {}
+                for n, p in pairs(M.Packets) do if type(n) == "string" and type(p) == "table" and type(p.send) == "function" then names[#names + 1] = n end end
+                table.sort(names)
+                out[#out + 1] = "all packets (" .. #names .. "): " .. table.concat(names, ", ")
+            end
+            local items = itemsFolder()
+            out[#out + 1] = "ground items: " .. (items and #items:GetChildren() or "no Items folder")
+            local ch = findChests(true)
+            local _, _, root = char()
+            for i, m in ipairs(ch) do
+                if i > 8 then break end
+                local hb = m:FindFirstChild("Hitbox")
+                out[#out + 1] = ("chest %s in %s%s"):format(m.Name, m:GetFullName(),
+                root and (" a " .. math.floor((hb.Position - root.Position).Magnitude) .. " st") or "")
+            end
+            out[#out + 1] = "chest in use: " .. (chestOk(manualChest) and ("manual " .. manualChest.Name) or "none")
+            out[#out + 1] = "metodo TP: " .. chestMethod .. " | ping " .. math.floor(ping() * 1000) .. " ms"
+            local inv = invCounts()
+            local invs = {}
+            for n, e in pairs(inv) do invs[#invs + 1] = n .. "=" .. e.qty end
+            out[#out + 1] = "inventario: " .. table.concat(invs, ", ")
+            for _, n in ipairs({ "Speed", "Pickup", "Chest TP", "Chest Pick", "Delete", "Drop", "Waste" }) do out[#out + 1] = n .. ": " .. statusText(n) end
+            out[#out + 1] = "--- last log lines ---"
+            for i = math.max(1, #LOG - 40), #LOG do out[#out + 1] = LOG[i] end
+            return table.concat(out, "\n")
+        end
+
+        local body = TabFarm.Scroll
+        local TH = Hub.Theme
+        local function nextOrder() return TabFarm:NextOrder() end
+
+        local function cfgLabel(parent, txt)
+            local l = Instance.new("TextLabel", parent)
+            l.Size = UDim2.new(1, 0, 0, 18)
+            l.BackgroundTransparency = 1
+            l.Text = txt
+            l.TextColor3 = TH.muted
+            l.Font = Enum.Font.Gotham
+            l.TextSize = 11
+            l.TextXAlignment = Enum.TextXAlignment.Left
+            l.TextTruncate = Enum.TextTruncate.AtEnd
+            l.LayoutOrder = nextOrder()
+            return l
+        end
+
+        local function styleBox(box)
+            box.BackgroundColor3 = TH.surface2
+            box.BorderSizePixel = 0
+            box.TextColor3 = TH.text
+            box.PlaceholderColor3 = TH.muted
+            box.Font = Enum.Font.GothamMedium
+            box.TextSize = 12
+            box.ClearTextOnFocus = false
+            Hub.Corner(box, 6)
+            Hub.Outline(box, TH.stroke, 1)
+        end
+
+        local function cfgButton(parent, txt, fn)
+            local b = Instance.new("TextButton", parent)
+            b.Size = UDim2.new(1, 0, 0, 30)
+            b.Font = Enum.Font.GothamMedium
+            b.TextSize = 12
+            b.TextColor3 = TH.text
+            b.BackgroundColor3 = TH.surface2
+            b.AutoButtonColor = false
+            b.Text = txt
+            b.LayoutOrder = nextOrder()
+            Hub.Corner(b, 6)
+            Hub.Outline(b, TH.stroke, 1)
+            Hub.OnTap(b, function() fn(b) end)
+            return b
+        end
+
+        local function cfgSwitch(parent, txt, key, onChange)
+            local row = Instance.new("Frame", parent)
+            row.Size = UDim2.new(1, 0, 0, 28)
+            row.BackgroundTransparency = 1
+            row.LayoutOrder = nextOrder()
+            local l = Instance.new("TextLabel", row)
+            l.Size = UDim2.new(1, -50, 1, 0)
+            l.BackgroundTransparency = 1
+            l.Text = txt
+            l.TextColor3 = TH.text
+            l.Font = Enum.Font.Gotham
+            l.TextSize = 12
+            l.TextXAlignment = Enum.TextXAlignment.Left
+            l.TextWrapped = true
+            Hub.MakeSwitch(row, F[key], function(value)
+                F[key] = value
+                if onChange then onChange(value) end
+            end, { pad = 0, wide = true })
+        end
+
+        local function cfgNumber(parent, txt, key, lo, hi)
+            local row = Instance.new("Frame", parent)
+            row.Size = UDim2.new(1, 0, 0, 28)
+            row.BackgroundTransparency = 1
+            row.LayoutOrder = nextOrder()
+            local l = Instance.new("TextLabel", row)
+            l.Size = UDim2.new(1, -84, 1, 0)
+            l.BackgroundTransparency = 1
+            l.Text = txt
+            l.TextColor3 = TH.text
+            l.Font = Enum.Font.Gotham
+            l.TextSize = 12
+            l.TextXAlignment = Enum.TextXAlignment.Left
+            l.TextTruncate = Enum.TextTruncate.AtEnd
+            local box = Instance.new("TextBox", row)
+            box.Size = UDim2.new(0, 76, 1, 0)
+            box.Position = UDim2.new(1, -76, 0, 0)
+            styleBox(box)
+            box.Text = tostring(F[key])
+            box.FocusLost:Connect(function()
+                local n = tonumber(box.Text)
+                if n then F[key] = math.clamp(n, lo, hi) end
+                box.Text = tostring(F[key])
+            end)
+        end
+
+        local function cfgText(parent, txt, key)
+            cfgLabel(parent, txt)
+            local box = Instance.new("TextBox", parent)
+            box.Size = UDim2.new(1, 0, 0, 30)
+            styleBox(box)
+            box.Text = tostring(F[key])
+            box.PlaceholderText = "e.g. Gold, Wood"
+            box.LayoutOrder = nextOrder()
+            box.FocusLost:Connect(function() F[key] = box.Text end)
+        end
+
+        local statusLabels = {}
+        local function newCard(titleTxt, featName, mainKey, onMain, collapsed)
+            local card = Instance.new("Frame", body)
+            AF.cards[#AF.cards + 1] = card
+            card.Size = UDim2.new(1, 0, 0, 0)
+            card.AutomaticSize = Enum.AutomaticSize.Y
+            card.BackgroundColor3 = TH.surface
+            card.BorderSizePixel = 0
+            card.LayoutOrder = nextOrder()
+            Hub.Corner(card, 8)
+            local pad = Instance.new("UIPadding", card)
+            pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 8), UDim.new(0, 8)
+            pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 10), UDim.new(0, 10)
+            local ly = Instance.new("UIListLayout", card)
+            ly.Padding = UDim.new(0, 6)
+            ly.SortOrder = Enum.SortOrder.LayoutOrder
+
+            local head = Instance.new("Frame", card)
+            head.Size = UDim2.new(1, 0, 0, 30)
+            head.BackgroundTransparency = 1
+            head.LayoutOrder = 1
+
+            local chevron = Instance.new("TextLabel", head)
+            chevron.Size = UDim2.fromOffset(14, 30)
+            chevron.BackgroundTransparency = 1
+            chevron.Text = "›"
+            chevron.TextColor3 = TH.muted
+            chevron.Font = Enum.Font.GothamBold
+            chevron.TextSize = 18
+
+            local arrow = Instance.new("TextButton", head)
+            arrow.Size = UDim2.new(1, -52, 1, 0)
+            arrow.Position = UDim2.fromOffset(18, 0)
+            arrow.BackgroundTransparency = 1
+            arrow.TextXAlignment = Enum.TextXAlignment.Left
+            arrow.TextColor3 = TH.text
+            arrow.Font = Enum.Font.GothamSemibold
+            arrow.TextSize = 13
+            arrow.TextTruncate = Enum.TextTruncate.AtEnd
+
+            if mainKey then
+                local switch = Hub.MakeSwitch(head, F[mainKey], function(value)
+                    F[mainKey] = value
+                    if onMain then onMain(value) end
+                end, { pad = 0 })
+                AF.paint = AF.paint or {}
+                AF.paint[mainKey] = function() switch.Set(F[mainKey]) end
+            end
+            if featName then
+                local st = Instance.new("TextLabel", card)
+                st.Size = UDim2.new(1, 0, 0, 16)
+                st.BackgroundTransparency = 1
+                st.Text = "status: waiting..."
+                st.TextColor3 = TH.muted
+                st.Font = Enum.Font.Gotham
+                st.TextSize = 11
+                st.TextXAlignment = Enum.TextXAlignment.Left
+                st.TextTruncate = Enum.TextTruncate.AtEnd
+                st.LayoutOrder = 2
+                statusLabels[featName] = st
+            end
+            local cfg = Instance.new("Frame", card)
+            cfg.Size = UDim2.new(1, 0, 0, 0)
+            cfg.AutomaticSize = Enum.AutomaticSize.Y
+            cfg.BackgroundTransparency = 1
+            cfg.LayoutOrder = 3
+            local cl = Instance.new("UIListLayout", cfg)
+            cl.Padding = UDim.new(0, 6)
+            cl.SortOrder = Enum.SortOrder.LayoutOrder
+            local open = not collapsed
+            local function paintArrow()
+                arrow.Text = titleTxt
+                chevron.Rotation = open and 90 or 0
+                cfg.Visible = open
+            end
+            paintArrow()
+            Hub.OnTap(arrow, function() open = not open paintArrow() end)
+            return cfg
+        end
+
+        do
+            local c = newCard("Speed", "Speed", "speed", function(on) local _, h = char() if not on and h then h.WalkSpeed = 16 end end)
+            cfgNumber(c, "Speed (16 = normal)", "speedVal", 16, 120)
+        end
+        do
+            local c = newCard("Auto Pickup (collect from ground)", "Pickup", "pickup")
+            cfgSwitch(c, "Pick up EVERYTHING (ALL mode)", "pickupAll")
+            cfgText(c, "Only these items (when ALL = NO):", "pickupList")
+            cfgNumber(c, "Range (studs)", "pickupRange", 5, 100)
+        end
+        do
+            local c = newCard("Auto TP Items to Chest", "Chest TP", "tp")
+            chestLbl = cfgLabel(c, "Chest: searching...")
+            cfgButton(c, "Select Chest (tap it on the map)", function() selecting = true end)
+            cfgText(c, "Items to send to the chest (comma-separated):", "tpList")
+            cfgSwitch(c, "Send ALL items", "tpAll")
+            cfgNumber(c, "Item range (studs)", "tpRange", 5, 60)
+        end
+        do
+            local c = newCard("Auto Pick Chest (take from chests)", "Chest Pick", "chestPick")
+            cfgSwitch(c, "Take EVERYTHING (ALL mode)", "chestPickAll")
+            cfgText(c, "Only these items (when ALL = NO):", "chestPickList")
+            cfgNumber(c, "Range (studs)", "chestPickRange", 5, 60)
+        end
+        do
+            local c = newCard("Auto Delete (removes ground items, local)", "Delete", "delete")
+            cfgSwitch(c, "Delete EVERYTHING (careful)", "deleteAll")
+            cfgText(c, "Delete only these items:", "deleteList")
+            cfgNumber(c, "Range (studs)", "deleteRange", 5, 100)
+        end
+        do
+            local c = newCard("Auto Drop (drop a set amount)", "Drop", "drop")
+            cfgText(c, "Items to drop:", "dropList")
+            cfgNumber(c, "Amount to drop (per item)", "dropAmount", 1, 99999)
+            cfgNumber(c, "Delay between drops (s)", "dropDelay", 0.05, 2)
+        end
+        do
+            local c = newCard("Auto Waste (eat the excess)", "Waste", "waste")
+            cfgText(c, "Items (comma-separated):", "wasteList")
+            cfgNumber(c, "Amount to keep", "wasteKeep", 0, 99999)
+            cfgSwitch(c, "Drop when eating is not possible", "wasteDrop")
+            cfgNumber(c, "Delay between uses (s)", "wasteDelay", 0.05, 2)
+        end
+        do
+            local c = newCard("Extra", nil, nil, nil, true)
+            cfgSwitch(c, "Anti-AFK", "antiAfk")
+        end
+
+        task.spawn(function()
+            while AF.running do
+                for name, lbl in pairs(statusLabels) do
+                    local t = statusText(name)
+                    lbl.Text = "status: " .. t
+                    lbl.TextColor3 = t:find("^FAILED") and Color3.fromRGB(235, 90, 90)
+                        or t:find("^WARNING") and Color3.fromRGB(235, 190, 70)
+                        or t:find("^OK") and Color3.fromRGB(100, 210, 130)
+                        or Color3.fromRGB(150, 150, 160)
+                end
+                local c = chestOk(manualChest) and manualChest or nil
+                if chestLbl then
+                    chestLbl.Text = (selectMsg and tick() < selectUntil) and selectMsg or ("Chest: " .. (selecting and "tap a chest..." or (c and c.Name or "none (select one)")))
+                end
+                task.wait(1)
+            end
+        end)
         function AF.unload()
             AF.running = false
             for k, v in pairs(F) do if type(v) == "boolean" then F[k] = false end end
@@ -4543,10 +5832,12 @@ task.spawn(function()
             if env.V_F2 == AF then env.V_F2 = nil end
         end
         table.insert(Hub.OnClose, function() AF.unload() end)
+        pcall(function() if loadLbl and loadLbl.Parent then loadLbl.Parent:Destroy() end end)
         notify(("Ready | Packets:%s GameUtil:%s"):format(M.Packets and "OK" or "NO", M.GameUtil and "OK" or "NO"))
     end)
     if not okF then
         warn("[Hub] Farm2: " .. tostring(errF))
+        pcall(function() loadLbl.Text = "Farm2 ERROR: " .. tostring(errF) end)
     end
 end)
 
@@ -4756,9 +6047,7 @@ local function loadAutoEquip()
         running = true
         task.spawn(function()
             while running do
-                Hub.Try("Auto Equip", function()
-                    if not AutoEquip.isEquipped(name) then pcall(AutoEquip.equip, name) end
-                end)
+                if not AutoEquip.isEquipped(name) then pcall(AutoEquip.equip, name) end
                 task.wait(interval or 0.5)
             end
         end)
@@ -4862,7 +6151,6 @@ local function loadAutoEquip()
         local last
         task.spawn(function()
             while running do
-                Hub.Try("Smart Equip", function()
                 local wantHoe = plantBoxNearby(range)
                 local target = wantHoe and resolveHoe(opts.hoe) or resolvePick(opts.pick)
                 if target then
@@ -4875,7 +6163,6 @@ local function loadAutoEquip()
                     warn("[AutoEquip] Could not find " .. (wantHoe and "any hoe" or "any pickaxe") .. " in your inventory")
                     last = "none"
                 end
-                end)
                 task.wait(opts.interval or 0.3)
             end
         end)
@@ -4900,11 +6187,20 @@ local function loadAutoEquip()
 end
 
 task.spawn(function()
+    local eqStatus = TabEquip:AddLabel("AutoEquip: loading...")
+    do
+        local row = eqStatus.Parent
+        if row then row.Size = UDim2.new(1, 0, 0, 64) end
+        eqStatus.TextSize = 11
+        eqStatus.TextYAlignment = Enum.TextYAlignment.Top
+    end
     local okE, AE = pcall(loadAutoEquip)
     if not okE or type(AE) ~= "table" then
         warn("[Hub] AutoEquip: " .. tostring(AE))
+        eqStatus.Text = "AutoEquip ERROR: " .. tostring(AE)
         return
     end
+    eqStatus.Text = "AutoEquip: ready"
     local LPlayer = game:GetService("Players").LocalPlayer
     local cfg = { enabled = false, hoe = nil, pick = nil, range = 25 }
     local gen = 0
@@ -4918,6 +6214,33 @@ task.spawn(function()
             AE.startSmart({ hoe = cfg.hoe, pick = cfg.pick, range = cfg.range })
         end)
     end
+
+    TabEquip:AddLabel("Auto Equip (hoe / pickaxe)")
+    TabEquip:AddButton("Equip pickaxe now", function()
+        local n = AE.resolvePick(cfg.pick)
+        if n then AE.equip(n) else AE.lastMsg = "no pickaxe found in your toolbar" end
+        task.wait(0.4)
+        eqStatus.Text = AE.report()
+    end)
+    TabEquip:AddButton("Equip hoe now", function()
+        local n = AE.resolveHoe(cfg.hoe)
+        if n then AE.equip(n) else AE.lastMsg = "no hoe found in your toolbar" end
+        task.wait(0.4)
+        eqStatus.Text = AE.report()
+    end)
+    TabEquip:AddToggle("Smart Equip", false, function(v) cfg.enabled = v apply() end)
+    TabEquip:AddInput("Hoe (empty = auto)", "", function(t)
+        cfg.hoe = (t ~= "" and t) or nil
+        apply()
+    end)
+    TabEquip:AddInput("Pickaxe (empty = auto)", "", function(t)
+        cfg.pick = (t ~= "" and t) or nil
+        apply()
+    end)
+    TabEquip:AddSlider("Plant Box range", 5, 100, 25, 1, function(v)
+        cfg.range = v
+        apply()
+    end)
 
     table.insert(Hub.OnClose, function()
         cfg.enabled = false
@@ -4989,6 +6312,17 @@ task.spawn(function()
         if hum and hum.WalkSpeed ~= P.speed then hum.WalkSpeed = P.speed end
     end)
 
+    TabPlayer:AddLabel("Player")
+    TabPlayer:AddToggle("Noclip", false, function(v)
+        P.noclip = v
+        if not v then restoreCollide() end
+    end)
+    TabPlayer:AddToggle("VehicleNoclip", false, function(v)
+        P.vnoclip = v
+        if not v then restoreCollide() end
+    end)
+    TabPlayer:AddLabel("Walk speed is now in the Farm2 tab.")
+
     StatsActions.isNoclip = function() return P.noclip end
     StatsActions.setNoclip = function(on)
         P.noclip, P.vnoclip = on, on
@@ -5015,16 +6349,3 @@ table.insert(Hub.OnClose, function()
         if type(rt) == "table" then rt.sessionId = (rt.sessionId or 0) + 1 end
     end)
 end)
-
-end
-
-do
-    local baseEnv = (getfenv and getfenv()) or _G
-    if setfenv then
-        pcall(setfenv, VtobyMain, setmetatable({}, { __index = baseEnv }))
-    end
-    local ok, err = xpcall(VtobyMain, function(e) return debug.traceback(tostring(e), 2) end)
-    if not ok then
-        warn("[Vtoby] failed to start: " .. tostring(err))
-    end
-end
