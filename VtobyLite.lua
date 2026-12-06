@@ -4260,7 +4260,7 @@ task.spawn(function()
             speed = false, speedVal = 19,
             pickup = false, pickupAll = true, pickupList = "Gold", pickupRange = 40,
             tp = false, tpAll = false, tpList = "Raw Gold", tpRange = 25,
-            chestPick = false, chestPickAll = true, chestPickList = "Gold", chestPickRange = 30,
+            chestPick = false, chestPickAll = false, chestPickList = "Gold", chestPickRange = 30,
             delete = false, deleteAll = false, deleteList = "Wood, Log, Stone, Raw Iron, Leaves", deleteRange = 25,
             drop = false, dropList = "Bluefruit", dropAmount = 300, dropDelay = 0.1,
             waste = false, wasteList = "Bluefruit", wasteKeep = 100, wasteDelay = 0.1, wasteDrop = true,
